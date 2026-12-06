@@ -193,6 +193,11 @@ class Pipe:
             new_errors = []
             for i, code in enumerate(new_code_blocks):
                 module_name = self._extract_module_name(code) or f"block_{i+1}"
+
+                # Skip testbench modules (consistent with the initial check in pipe())
+                if module_name.lower().startswith("tb_") or module_name.lower().startswith("test_"):
+                    continue
+
                 has_error, error_msg = self._check_syntax(code, module_name)
                 if has_error:
                     new_errors.append({"module": module_name, "code": code, "error": error_msg})

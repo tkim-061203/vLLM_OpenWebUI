@@ -1,7 +1,7 @@
 """
 title: Check Verilog Syntax
 author: user
-version: 1.0.0
+version: 1.2.0
 type: action
 icon_url: data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIyNCIgaGVpZ2h0PSIyNCIgdmlld0JveD0iMCAwIDI0IDI0IiBmaWxsPSJub25lIiBzdHJva2U9ImN1cnJlbnRDb2xvciIgc3Ryb2tlLXdpZHRoPSIyIiBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS1saW5lam9pbj0icm91bmQiPjxwb2x5bGluZSBwb2ludHM9IjIwIDYgOSAxNyA0IDEyIj48L3BvbHlsaW5lPjwvc3ZnPg==
 """
@@ -15,6 +15,14 @@ from pydantic import BaseModel, Field
 
 class Action:
     class Valves(BaseModel):
+        compiler_engine: str = Field(
+            default="iverilog",
+            description="Compiler engine for syntax check: 'iverilog' or 'verilator'"
+        )
+        iverilog_path: str = Field(
+            default="iverilog",
+            description="Path to iverilog executable"
+        )
         verilator_path: str = Field(
             default="verilator",
             description="Path to verilator executable"
@@ -87,10 +95,11 @@ class Action:
             return None
 
         # Check each code block
+        engine_name = self.valves.compiler_engine.lower()
         await __event_emitter__(
             {
                 "type": "status",
-                "data": {"description": f"Checking {len(code_blocks)} Verilog block(s)...", "done": False},
+                "data": {"description": f"Checking {len(code_blocks)} Verilog block(s) using {engine_name}...", "done": False},
             }
         )
 
@@ -119,7 +128,7 @@ class Action:
         await __event_emitter__(
             {
                 "type": "message",
-                "data": {"content": f"\n\n---\n\n**🔍 SYNTAX CHECK RESULTS:**\n\n{results_text}"},
+                "data": {"content": f"\n\n---\n\n**🔍 SYNTAX CHECK RESULTS ({engine_name.upper()}):**\n\n{results_text}"},
             }
         )
 
@@ -153,15 +162,51 @@ class Action:
 
     def _check_code_syntax(self, code: str, module_name: str) -> str:
         """Check syntax of Verilog code string."""
-        file_path = os.path.join(self.valves.temp_dir, f"{module_name}.v")
+        file_path = os.path.join(self.valves.temp_dir, f"{module_name}.sv")
         
         try:
-            with open(file_path, "w") as f:
+            with open(file_path, "w", encoding="utf-8") as f:
                 f.write(code)
         except Exception as e:
             return f"🔴 **{module_name}**: Failed to save - {str(e)}"
 
-        return self._run_verilator(file_path, module_name)
+        engine = self.valves.compiler_engine.strip().lower()
+        if engine == "iverilog":
+            return self._run_iverilog(file_path, module_name)
+        else:
+            return self._run_verilator(file_path, module_name)
+
+    def _run_iverilog(self, file_path: str, display_name: str) -> str:
+        """Run iverilog lint-only check matching GNU_COMBA flags & parsing."""
+        # GNU_COMBA flags: -tnull -Wno-timescale -Wno-implicit -g2012
+        cmd = [
+            self.valves.iverilog_path,
+            "-tnull",
+            "-Wno-timescale",
+            "-Wno-implicit",
+            "-g2012",
+            file_path,
+        ]
+
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            output = (result.stderr + result.stdout).strip()
+
+            # Filter genuine errors using GNU_COMBA error pattern
+            error_re = re.compile(r'^[^:\n]+:\d+:\s*error:', re.MULTILINE | re.IGNORECASE)
+            error_count = len(error_re.findall(output))
+
+            if result.returncode == 0 and error_count == 0:
+                return f"🟢 **{display_name}**: Syntax OK (iverilog) ✓"
+            elif error_count == 0:
+                return f"🟡 **{display_name}**: Passed with warnings (iverilog)\n```\n{output}\n```"
+            else:
+                return f"🔴 **{display_name}**: {error_count} Syntax error(s) (iverilog)\n```\n{output}\n```"
+
+        except subprocess.TimeoutExpired:
+            return f"🔴 **{display_name}**: iverilog timeout"
+        except FileNotFoundError:
+            return f"🔴 **{display_name}**: iverilog executable not found"
 
     def _run_verilator(self, file_path: str, display_name: str) -> str:
         """Run verilator and return formatted result."""
@@ -188,13 +233,13 @@ class Action:
             filtered_output = '\n'.join(filtered_lines).strip()
 
             if result.returncode == 0 and not filtered_output:
-                return f"🟢 **{display_name}**: Syntax OK ✓"
+                return f"🟢 **{display_name}**: Syntax OK (verilator) ✓"
             elif result.returncode == 0:
-                return f"🟡 **{display_name}**: Passed with warnings\n```\n{filtered_output}\n```"
+                return f"🟡 **{display_name}**: Passed with warnings (verilator)\n```\n{filtered_output}\n```"
             else:
-                return f"🔴 **{display_name}**: Syntax errors\n```\n{filtered_output}\n```"
+                return f"🔴 **{display_name}**: Syntax errors (verilator)\n```\n{filtered_output}\n```"
 
         except subprocess.TimeoutExpired:
             return f"🔴 **{display_name}**: Verilator timeout"
         except FileNotFoundError:
-            return f"🔴 **{display_name}**: Verilator not found"
+            return f"🔴 **{display_name}**: Verilator executable not found"
